@@ -73,6 +73,7 @@ type gui struct {
 	nextBtn     widget.Clickable
 	backBtn     widget.Clickable
 	finishBtn   widget.Clickable
+	retryBtn    widget.Clickable
 	existingDir string
 	existingVer string
 	upgrade     bool
@@ -422,13 +423,25 @@ func (g *gui) installContent(gtx layout.Context) layout.Dimensions {
 				}),
 			)
 		}
+		if errMsg != "" && g.retryBtn.Clicked(gtx) {
+			g.errMsg.Store("")
+			g.done.Store(false)
+			g.progress.Store(0.0)
+			g.startInstall()
+		}
 		children = append(children,
 			layout.Flexed(1, layout.Spacer{}.Layout),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
-					layout.Flexed(1, layout.Spacer{}.Layout),
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions { return g.btn(gtx, &g.finishBtn, "完成", true) }),
-				)
+				row := []layout.FlexChild{layout.Flexed(1, layout.Spacer{}.Layout)}
+				if errMsg != "" {
+					row = append(row,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions { return g.btn(gtx, &g.retryBtn, "重试安装", true) }),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout))
+				}
+				row = append(row, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return g.btn(gtx, &g.finishBtn, "完成", errMsg == "")
+				}))
+				return layout.Flex{Axis: layout.Horizontal}.Layout(gtx, row...)
 			}),
 		)
 		return layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx, children...)

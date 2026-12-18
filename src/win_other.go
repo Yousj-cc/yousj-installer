@@ -24,6 +24,8 @@ func defaultInstallDir(name string) string {
 	return filepath.Join(home, name)
 }
 func scheduleSelfDelete(dir string, keepData bool) {}
+func closeRunningApp(exePath string) int            { return 0 }
+func closeRunningInDir(dir string) int              { return 0 }
 func launchApp(exePath string) error {
 	cmd := exec.Command(exePath)
 	cmd.Dir = filepath.Dir(exePath)

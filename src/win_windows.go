@@ -9,7 +9,10 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
+	"unsafe"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
@@ -126,6 +129,129 @@ func scheduleSelfDelete(dir string, keepData bool) {
 	cmd.Env = append(os.Environ(), "YOUSJ_SELF="+self, "YOUSJ_DIR="+dir)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	cmd.Start()
+}
+
+// runningPIDs returns PIDs whose image path is exactly exePath
+// (the old version installed at the target location), excluding ourselves.
+func runningPIDs(exePath string) []uint32 {
+	target, err := filepath.Abs(exePath)
+	if err != nil {
+		target = exePath
+	}
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return nil
+	}
+	defer windows.CloseHandle(snap)
+	var entry windows.ProcessEntry32
+	entry.Size = uint32(unsafe.Sizeof(entry))
+	if err := windows.Process32First(snap, &entry); err != nil {
+		return nil
+	}
+	self := uint32(os.Getpid())
+	base := filepath.Base(target)
+	var pids []uint32
+	for {
+		if entry.ProcessID != self && entry.ProcessID != 0 {
+			name := windows.UTF16ToString(entry.ExeFile[:])
+			if strings.EqualFold(name, base) {
+				if img := processImagePath(entry.ProcessID); img != "" && strings.EqualFold(img, target) {
+					pids = append(pids, entry.ProcessID)
+				}
+			}
+		}
+		if err := windows.Process32Next(snap, &entry); err != nil {
+			break
+		}
+	}
+	return pids
+}
+
+func processImagePath(pid uint32) string {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return ""
+	}
+	defer windows.CloseHandle(h)
+	buf := make([]uint16, 1024)
+	size := uint32(len(buf))
+	if err := windows.QueryFullProcessImageName(h, 0, &buf[0], &size); err != nil {
+		return ""
+	}
+	return windows.UTF16ToString(buf[:size])
+}
+
+// closeRunningInDir terminates any residual process running an EXE from
+// inside dir (old version helpers, a lingering uninstaller, a windowless
+// leftover), excluding ourselves. Returns how many were closed.
+func closeRunningInDir(dir string) int {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		abs = dir
+	}
+	prefix := strings.ToLower(abs) + `\`
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return 0
+	}
+	defer windows.CloseHandle(snap)
+	var entry windows.ProcessEntry32
+	entry.Size = uint32(unsafe.Sizeof(entry))
+	if err := windows.Process32First(snap, &entry); err != nil {
+		return 0
+	}
+	self := uint32(os.Getpid())
+	closed := 0
+	for {
+		if entry.ProcessID != self && entry.ProcessID != 0 {
+			if img := processImagePath(entry.ProcessID); img != "" &&
+				strings.HasPrefix(strings.ToLower(img), prefix) {
+				if h, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, entry.ProcessID); err == nil {
+					if err := windows.TerminateProcess(h, 0); err == nil {
+						closed++
+					}
+					windows.CloseHandle(h)
+				}
+			}
+		}
+		if err := windows.Process32Next(snap, &entry); err != nil {
+			break
+		}
+	}
+	if closed > 0 {
+		time.Sleep(300 * time.Millisecond)
+	}
+	return closed
+}
+
+// closeRunningApp automatically terminates the old version running from
+// exePath so an upgrade can overwrite it without asking the user to close
+// anything. Returns how many processes were closed. Waits until they are
+// actually gone (max ~5s) so the file lock is released before we write.
+func closeRunningApp(exePath string) int {
+	pids := runningPIDs(exePath)
+	if len(pids) == 0 {
+		return 0
+	}
+	closed := 0
+	for _, pid := range pids {
+		h, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, pid)
+		if err != nil {
+			continue
+		}
+		if err := windows.TerminateProcess(h, 0); err == nil {
+			closed++
+		}
+		windows.CloseHandle(h)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(runningPIDs(exePath)) == 0 {
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	return closed
 }
 
 func launchApp(exePath string) error {

@@ -22,7 +22,7 @@ import (
 //   [zip bytes][config json][footer 24B: magic "YOUSJINS" + zipLen u64 + cfgLen u64]
 
 const payloadMagic = "YOUSJINS"
-const installerVersion = "1.0.0"
+const installerVersion = "1.0.1"
 
 type AppConfig struct {
 	Name      string   `json:"name"`

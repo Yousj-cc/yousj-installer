@@ -59,15 +59,42 @@ func installPayload(p *payload, opts InstallOptions, progress func(float64, stri
 	if err != nil {
 		return fmt.Errorf("安装包数据打不开：%v", err)
 	}
+	// Upgrade while the old version is open: close it automatically and
+	// start installing right away, never ask the user to close it manually.
+	exeDest := filepath.Join(opts.Dir, filepath.FromSlash(p.cfg.Exe))
+	if progress != nil {
+		progress(0.01, "正在检查旧版本")
+	}
+	if n := closeRunningApp(exeDest) + closeRunningInDir(opts.Dir); n > 0 && progress != nil {
+		progress(0.02, "已自动关闭旧版本，开始安装")
+	}
+	// Real byte progress across all payload files.
+	var totalBytes int64
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() || strings.Contains(f.Name, "..") || isDataPath(f.Name, p.cfg.DataDirs) {
+			continue
+		}
+		totalBytes += int64(f.UncompressedSize64)
+	}
+	var doneBytes int64
+	report := func(status string) {
+		if progress == nil {
+			return
+		}
+		frac := 0.02
+		if totalBytes > 0 {
+			frac = 0.02 + 0.88*float64(doneBytes)/float64(totalBytes)
+		}
+		if frac > 0.90 {
+			frac = 0.90
+		}
+		progress(frac, status)
+	}
 	var installed []string
-	total := len(zr.File)
-	for i, f := range zr.File {
+	for _, f := range zr.File {
 		rel := filepath.FromSlash(f.Name)
 		if strings.Contains(f.Name, "..") {
 			continue
-		}
-		if progress != nil {
-			progress(float64(i)/float64(max(total, 1)), "正在安装 "+filepath.Base(f.Name))
 		}
 		if f.FileInfo().IsDir() {
 			os.MkdirAll(filepath.Join(opts.Dir, rel), 0o755)
@@ -80,7 +107,13 @@ func installPayload(p *payload, opts InstallOptions, progress func(float64, stri
 		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 			return err
 		}
-		if err := extractOne(f, dest); err != nil {
+		base := filepath.Base(f.Name)
+		report("正在安装 " + base)
+		err := extractOne(f, dest, func(n int64) {
+			doneBytes += n
+			report("正在安装 " + base)
+		}, func(s string) { report(s) })
+		if err != nil {
 			return err
 		}
 		installed = append(installed, filepath.ToSlash(rel))
@@ -126,31 +159,89 @@ func installPayload(p *payload, opts InstallOptions, progress func(float64, stri
 	return nil
 }
 
-// extractOne writes one zip entry, retrying while the old version's EXE is
-// still locked (upgrade while the app is closing).
-func extractOne(f *zip.File, dest string) error {
+// extractOne streams one zip entry to dest (reporting real bytes written).
+// If dest is locked by a still-running old version, it closes that process
+// automatically and retries with visible status, giving up with a clear
+// error after ~20s instead of silently hanging.
+func extractOne(f *zip.File, dest string, onBytes func(int64), status func(string)) error {
 	rc, err := f.Open()
 	if err != nil {
 		return err
 	}
 	defer rc.Close()
-	data, err := io.ReadAll(rc)
+	tmp := dest + ".yousj-tmp"
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
 	if err != nil {
+		return fmt.Errorf("写入 %s 失败：%v", filepath.Base(dest), err)
+	}
+	buf := make([]byte, 256*1024)
+	for {
+		n, rerr := rc.Read(buf)
+		if n > 0 {
+			if _, werr := out.Write(buf[:n]); werr != nil {
+				out.Close()
+				os.Remove(tmp)
+				return fmt.Errorf("写入 %s 失败：%v", filepath.Base(dest), werr)
+			}
+			if onBytes != nil {
+				onBytes(int64(n))
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			out.Close()
+			os.Remove(tmp)
+			return rerr
+		}
+	}
+	if err := out.Close(); err != nil {
+		os.Remove(tmp)
 		return err
 	}
-	deadline := time.Now().Add(60 * time.Second)
+	// Atomic replace via temp file. Failure is not only a running old
+	// version: residual processes, antivirus scanning/locking the new EXE,
+	// a read-only attribute, or a directory without write permission all
+	// surface here. Handle each: auto-close residual processes, clear
+	// read-only, rename the old file aside (Windows allows renaming even
+	// a running EXE), retry while AV scans, then report the real error.
+	os.Chmod(dest, 0o666) // clear read-only if present; ignore errors
+	deadline := time.Now().Add(20 * time.Second)
+	var lastErr error
 	for {
-		tmp := dest + ".yousj-tmp"
-		if err := os.WriteFile(tmp, data, 0o755); err == nil {
+		if err := os.Rename(tmp, dest); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+		if status != nil {
+			status("文件被占用，正在自动关闭旧版并重试…")
+		}
+		closeRunningApp(dest)
+		closeRunningInDir(filepath.Dir(dest))
+		os.Chmod(dest, 0o666)
+		if err := os.Rename(tmp, dest); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+		aside := dest + ".yousj-old"
+		os.Remove(aside)
+		if err := os.Rename(dest, aside); err == nil {
 			if err := os.Rename(tmp, dest); err == nil {
+				os.Remove(aside) // best effort; a locked leftover is harmless
 				return nil
+			} else {
+				lastErr = err
 			}
-			os.Remove(tmp)
+			os.Rename(aside, dest) // roll back
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("写入 %s 失败，旧版本可能还在运行，先关掉它再装", filepath.Base(dest))
+			os.Remove(tmp)
+			return fmt.Errorf("写入 %s 失败：%v。已自动关闭旧版并重试，仍失败多半是杀毒软件拦截或安装目录无写入权限，可点重试，或换个安装路径", filepath.Base(dest), lastErr)
 		}
-		time.Sleep(400 * time.Millisecond)
+		time.Sleep(300 * time.Millisecond)
 	}
 }
 
