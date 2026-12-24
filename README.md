@@ -25,3 +25,7 @@ yousj-installer pack --name "My App" --dir ./dist --exe app.exe --version 1.2.0
 ```
 
 联系：yousj@yousj.cc
+
+## License
+
+MIT + NO CLAUDE License (MITNC-1.0) — see [LICENSE](LICENSE). No Claude / Anthropic use permitted.
